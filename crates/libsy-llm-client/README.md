@@ -19,27 +19,34 @@ retries plus ordered candidate fallback.
 It depends on `switchyard-libsy`, `switchyard-protocol`, and
 `switchyard-translation`; no server, no provider SDK.
 
+With the opt-in `media` Cargo feature, per-target [media settings](MEDIA.md) use `dynamo-multimodal` to fetch media,
+resize images, and decode video frames. The client formats the result for each provider.
+
 ## Concepts
 
-- **Model configs.** A client is built from [`ModelConfig`] values, each keyed by a
-  [`ModelId`]. Each model has a default [`Backend`] and can have additional backends
-  for other wire formats. [`TranslatingLlmClient::call_rewrite_model`] uses the
-  request's metadata wire format when set, otherwise the model's default backend.
+- **Target configs.** Each [`ModelConfig`] has a target name, a default [`Backend`],
+  and optional backends for other wire formats. The target name selects settings.
+  `with_provider_model` supplies the model ID sent upstream. For example, targets
+  `efficient` and `capable` can use the same model with different reasoning efforts.
 - **Model ids.** A [`ModelId`] is a newtype over `String` that behaves like one — it
   derefs to `str`, compares against string literals, and converts from `&str` or
   `String` with `.into()`. Anywhere below that takes `impl Into<ModelId>` accepts a
   bare literal; the borrowed positions need a `ModelId` value to reference.
-- **Backends.** A [`Backend`] is one of `OpenAiChat`, `OpenAiResponses`, or
-  `Anthropic`, each wrapping an [`HttpBackendConfig`] (`base_url`, `api_key`,
+- **Backends.** A [`Backend`] is one of `OpenAiChat`, `OpenAiResponses`,
+  `Anthropic`, or `AmazonConverse`, each wrapping an [`HttpBackendConfig`] (`base_url`, `api_key`,
   static `extra_headers`, default `extra_body` fields, and `max_retries`). The
   variant fixes the URL path and auth scheme (Bearer vs `x-api-key` +
   `anthropic-version`).
-- **Model rewrite.** The resolved [`ModelId`] is both the map key and the model id
-  sent upstream — it overwrites whatever `model` the request arrived with.
-- **Streaming is chosen by the encoded request body.** If the body has
-  `stream: true` after `extra_body` is applied, you get `LlmResponse::Stream`; otherwise
-  `LlmResponse::Agg`. OpenAI Chat streaming requests default
-  `stream_options.include_usage` to `true`; an explicit caller value is preserved.
+- **Model rewrite.** OpenAI and Anthropic backends put the selected provider model ID
+  in the JSON `model` field. If no provider model is configured, the client uses the
+  target name. Converse URL-encodes that same ID as a single URL path segment.
+- **Streaming.** OpenAI and Anthropic backends read the JSON `stream` field after
+  applying `extra_body`. Streaming calls return `LlmResponse::Stream` and buffered
+  calls return `LlmResponse::Agg`. OpenAI Chat defaults `stream_options.include_usage`
+  to `true` for streaming requests and preserves an explicit caller value.
+  For Converse, `LlmRequest.stream` selects the URL suffix `converse-stream` or
+  `converse`. The client removes `model` and `stream` from the JSON body, including
+  values supplied in `extra_body`. See the [Converse configuration example](../../docs/reference/toml_schema.md#amazon-bedrock-converse).
 
 ## Add the dependency
 
@@ -71,6 +78,7 @@ fn build_client() -> switchyard_llm_client::Result<TranslatingLlmClient> {
         forward_auth: false,
         extra_headers: BTreeMap::new(),
         extra_body: BTreeMap::new(),
+        omit_body_fields: Default::default(),
         reasoning_effort: None,
         max_retries: 2,
         failure_cooldown: std::time::Duration::from_secs(5),
@@ -100,7 +108,7 @@ async fn ask(client: &TranslatingLlmClient) -> switchyard_llm_client::Result<Str
         metadata: None,
     };
 
-    // model_name wins over request.llm_request.model; it is also sent upstream.
+    // The explicit target takes precedence over the request model field.
     let model = ModelId::from("gpt-4o-mini");
     let response = client.call_rewrite_model(request, Some(&model)).await?;
 
@@ -238,9 +246,10 @@ fn build_multi_format_client(
 
 ## Headers & auth
 
-- The `Backend` variant sets auth: OpenAI formats send `Authorization: Bearer <key>`;
+- OpenAI and Converse backends send `Authorization: Bearer <key>` with a configured key.
   Anthropic sends `x-api-key: <key>` plus `anthropic-version`.
-- By default, only `x-request-id` from `request.metadata.http_headers` is forwarded.
+- By default, the client forwards caller-supplied `x-request-id` and `x-session-id`
+  from `request.metadata.http_headers` unless the caller marks them as connection-specific.
   With `forward_auth`, application headers are forwarded, while connection, destination,
   body, and the selected provider's owned headers are removed or rebuilt.
 - `HttpBackendConfig::forward_auth` uses the caller's credential instead of the
@@ -248,15 +257,17 @@ fn build_multi_format_client(
   normalize `authorization`, `chatgpt-account-id`, and `x-openai-fedramp`.
   Anthropic backends forward `authorization` or `x-api-key`; they also keep
   `oauth-*` values from `anthropic-beta` and remove other caller-supplied beta values.
-  The forwarding backends in one route must use one credential family (OpenAI or
-  Anthropic) unless they all use the same scheme, host, and port, such as one LLM
+  Converse backends forward the caller's `authorization` header.
+  The forwarding backends in one route must use one credential family (OpenAI,
+  Anthropic, or Amazon Bedrock) unless they all use the same scheme, host, and port, such as one LLM
   gateway that accepts the caller's gateway key on every endpoint. Such a route
   serves Chat Completions and Responses callers and forwards their bearer token
   to every forwarding backend. Backends that send a configured key are not restricted.
   Headers owned by other providers are preserved as application headers.
 - Per-backend custom headers go in `HttpBackendConfig::extra_headers`. Set credentials with
-  `api_key`. OpenAI backends reject `Authorization`; Anthropic backends reject `x-api-key`
-  and `anthropic-version`. Header names are case-insensitive.
+  `api_key`. OpenAI and Converse backends reserve `Authorization`. Anthropic backends reject `x-api-key`
+  and `anthropic-version`. Header names are case-insensitive. Configured values replace
+  caller values for the same header name.
 - Per-target top-level request defaults go in `HttpBackendConfig::extra_body`.
   The merge is shallow and fields already present in the request take precedence.
 - Anthropic reconstruction preserves the caller's native `thinking` settings, including
@@ -278,11 +289,14 @@ fn build_multi_format_client(
   fields, array input, non-Codex endpoints, and the translation codec's exact
   preservation remain unchanged.
 - `ModelConfig::with_responses_reasoning` controls Responses reasoning replay.
-  Every Responses model defaults to `PreserveEncrypted`: plaintext is removed,
-  encrypted provider state is retained. Stored reasoning IDs are retained unless
-  the request sets `store: false`. Switchyard's translated Anthropic reasoning is
-  removed. Set `Drop` for
-  a backend that cannot consume provider reasoning. Messages and tool history are retained.
+  The default, `Auto`, uses the final outgoing model ID after body overrides,
+  falling back to the configured provider model when the field is omitted.
+  OpenAI targets use `PreserveEncrypted`: plaintext is removed and encrypted
+  provider state is retained. Stored reasoning IDs are retained unless the request sets
+  `store: false`. Other targets use `PreservePlaintext`: `summary` and `content`
+  are retained and opaque `encrypted_content` is removed. Switchyard's translated
+  Anthropic reasoning payload is always removed. Set `Drop` for a backend that
+  cannot consume provider reasoning. Messages and tool history are retained.
 - `HttpBackendConfig::failure_cooldown` skips completion calls to a backend briefly
   after an exhausted transient failure. Zero disables it. State is shared per model
   within the client. Calls resume when the cooldown expires. Deployment TOML defaults
@@ -327,9 +341,8 @@ after a stream has started does not count another attempt.
 | `Timeout { source }` | request or response body read exceeded its timeout |
 | `Transport { source }` | connection failure, including a connect timeout, or another transport failure |
 | `ContextWindowExceeded { model, message }` | upstream 400 detected as a context overflow (checked before `UpstreamHttp`, so callers can evict-and-retry) |
-| `UpstreamHttp { status, body }` | any other non-2xx upstream response |
+| `UpstreamHttp { status, body, headers }` | any other non-2xx upstream response |
 | `InvalidResponse { source }` | the upstream response could not be decoded |
-| `Other(source)` | a client-specific failure outside the shared categories |
 
 [`switchyard_protocol::Request`]: ../protocol
 [`switchyard_protocol::Response`]: ../protocol

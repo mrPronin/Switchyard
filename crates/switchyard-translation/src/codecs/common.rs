@@ -5,15 +5,40 @@
 
 use serde_json::{Map, Value};
 
+use crate::codecs::converse::CONVERSE_NATIVE_FIELDS_KEY;
 use crate::error::{Result, TranslationError};
-use crate::llm::{ContentBlock, LlmRequest, Tool, ToolChoice};
+use crate::llm::{ANTHROPIC_REQUEST_KEY, ContentBlock, LlmRequest, Tool, ToolChoice};
 
-// Internal provenance survives mutations that invalidate exact request replay.
-pub(crate) const ANTHROPIC_REQUEST_KEY: &str = "switchyard_anthropic_request";
+/// Scales temperature between ranges with a minimum of zero.
+pub(crate) fn scale_temperature(temperature: f64, source_max: f64, target_max: f64) -> f64 {
+    if source_max == target_max {
+        return temperature;
+    }
+    (temperature / source_max) * target_max
+}
+
+/// Request extension key that marks a request decoded from an OpenAI wire body.
+pub(crate) const OPENAI_REQUEST_KEY: &str = "switchyard_openai_request";
 
 /// Returns true when the request was decoded from an Anthropic Messages body.
 pub(crate) fn is_anthropic_request(request: &LlmRequest) -> bool {
     request.extensions.fields.get(ANTHROPIC_REQUEST_KEY) == Some(&Value::Bool(true))
+}
+
+/// Returns true when the request was decoded from an OpenAI Chat or Responses body.
+pub(crate) fn is_openai_request(request: &LlmRequest) -> bool {
+    request.extensions.fields.get(OPENAI_REQUEST_KEY) == Some(&Value::Bool(true))
+}
+
+/// Returns true when `prompt_cache_options.mode` is `"explicit"` on the request.
+pub fn is_prompt_caching_explicit(request: &LlmRequest) -> bool {
+    request
+        .extensions
+        .fields
+        .get("prompt_cache_options")
+        .and_then(|options| options.get("mode"))
+        .and_then(Value::as_str)
+        == Some("explicit")
 }
 
 /// Converts an OpenAI allowed-tools policy to a restricted function list and mode.
@@ -224,7 +249,11 @@ pub(crate) fn provider_extensions(
 ) -> Map<String, Value> {
     let mut extensions = Map::new();
     for (key, value) in object {
-        if key != ANTHROPIC_REQUEST_KEY && !known.contains(&key.as_str()) {
+        if key != ANTHROPIC_REQUEST_KEY
+            && key != CONVERSE_NATIVE_FIELDS_KEY
+            && key != OPENAI_REQUEST_KEY
+            && !known.contains(&key.as_str())
+        {
             extensions.insert(key.clone(), value.clone());
         }
     }
@@ -237,6 +266,18 @@ pub(crate) fn provider_cost(value: &Map<String, Value>) -> Option<f64> {
         .get("cost")
         .and_then(Value::as_f64)
         .filter(|cost| cost.is_finite() && *cost >= 0.0)
+}
+
+/// Reads `cost_details.upstream_inference_cost` when reported as a finite nonnegative USD amount.
+pub(crate) fn cost_details(value: &Map<String, Value>) -> Option<crate::llm::CostDetails> {
+    let upstream_inference_cost = value
+        .get("cost_details")
+        .and_then(|details| details.get("upstream_inference_cost"))
+        .and_then(Value::as_f64)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)?;
+    Some(crate::llm::CostDetails {
+        upstream_inference_cost: Some(upstream_inference_cost),
+    })
 }
 
 /// Cache duration must survive decoding because one-hour writes can have a different rate.
@@ -258,6 +299,18 @@ pub(crate) fn cache_usage_details(
     cache
 }
 
+/// Uses the reported total or sums the available counts. Returns `None` on overflow.
+pub(crate) fn total_tokens(usage: &crate::llm::Usage) -> Option<u64> {
+    usage.total_tokens.or_else(|| {
+        usage
+            .input_tokens
+            .unwrap_or(0)
+            .checked_add(usage.cached_input_tokens().unwrap_or(0))?
+            .checked_add(usage.cache_creation_input_tokens().unwrap_or(0))?
+            .checked_add(usage.output_tokens.unwrap_or(0))
+    })
+}
+
 /// These fields preserve provider charges and cache duration across response formats.
 pub(crate) fn encode_usage_metadata(mut value: Value, usage: &crate::llm::Usage) -> Value {
     if let Some(cost) = usage
@@ -265,6 +318,19 @@ pub(crate) fn encode_usage_metadata(mut value: Value, usage: &crate::llm::Usage)
         .filter(|cost| cost.is_finite() && *cost >= 0.0)
     {
         value["cost"] = serde_json::json!(cost);
+    }
+    if let Some(cost) = usage
+        .upstream_inference_cost()
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+    {
+        if let Some(details) = value.get_mut("cost_details").and_then(Value::as_object_mut) {
+            details.insert(
+                "upstream_inference_cost".to_string(),
+                serde_json::json!(cost),
+            );
+        } else {
+            value["cost_details"] = serde_json::json!({"upstream_inference_cost": cost});
+        }
     }
     if let Some(tokens) = usage
         .cache
@@ -304,5 +370,33 @@ mod tests {
             Some("rs_2")
         );
         assert_eq!(encrypted_reasoning_data(&[json!({"type": "other"})]), None);
+    }
+
+    #[test]
+    fn cost_details_preserves_zero_ignores_malformed_and_emits_independently() {
+        let decode = |value: Value| cost_details(value.as_object().unwrap());
+
+        assert_eq!(
+            decode(json!({"cost_details": {"upstream_inference_cost": 0}}))
+                .and_then(|d| d.upstream_inference_cost),
+            Some(0.0)
+        );
+        for invalid in [
+            json!({}),
+            json!({"cost_details": null}),
+            json!({"cost_details": {"upstream_inference_cost": -0.01}}),
+            json!({"cost_details": {"upstream_inference_cost": "0.01"}}),
+        ] {
+            assert_eq!(decode(invalid), None);
+        }
+
+        let mut usage = crate::llm::Usage::default();
+        usage.set_upstream_inference_cost(0.0);
+        let encoded = encode_usage_metadata(json!({"prompt_tokens": 9}), &usage);
+        assert_eq!(encoded.get("cost"), None);
+        assert_eq!(
+            encoded["cost_details"],
+            json!({"upstream_inference_cost": 0.0})
+        );
     }
 }

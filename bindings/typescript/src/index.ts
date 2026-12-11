@@ -3,6 +3,9 @@
 
 import { createRequire } from "node:module";
 
+export * from "./algorithm.js";
+export { TranslationEngine, TranslationError, WireFormat } from "./translation.js";
+
 /** Opaque routing state. Store it unchanged and pass it back on the same branch. */
 export type CompositeState = { readonly [key: string]: unknown };
 
@@ -11,26 +14,34 @@ export interface CompositeOptions {
   classifier: {
     classify_trigger: "user_turn" | "new_session";
     fail_open: boolean;
-    decision: {
-      cutoff: number;
-      candidates: Record<string, "capable" | "efficient">;
-      evidence: unknown;
-      instructions?: unknown;
-      criteria?: Record<string, unknown>;
-    };
+    /** Selects capable-first when the `capable` probability is above this. Defaults to 0.6. */
+    cutoff?: number;
   };
-  stage: {
-    efficient_first_threshold: number;
-    capable_first_threshold: number;
-    /** Defaults to -1 for capable-first, otherwise 0. Set 0 to disable the hold. */
-    efficient_hold_turns?: number;
-  };
+  /** Stage profiles. The classifier's tier selects one for the turn. */
+  stage: { efficient_first: StageProfile; capable_first: StageProfile };
+}
+
+export interface StageProfile {
+  /** Confidence the tool signals need to switch tiers. */
+  threshold: number;
+  /** Trailing tool results scored. Defaults to 3. */
+  recent_window?: number;
+  /** Requests kept on a tier after switching to it. Defaults to 2. Set 0 to disable. */
+  hold_turns?: number;
+  /** Pin to capable after switching to it until the session resets. Defaults to false. */
+  capable_sticky?: boolean;
+  /** Pin to efficient after switching to it until the session resets. Defaults to true for capable-first, otherwise false. */
+  efficient_sticky?: boolean;
+  /** System prompt for requests routed to the capable model. */
+  capable_system_prompt?: string;
 }
 
 export interface Selection {
   model: string;
   /** Present only when the state changed. */
   state?: CompositeState;
+  /** Prepend this to the system prompt of the request sent to `model`. */
+  systemPrompt?: string;
 }
 
 /** Text and tool activity used for routing, in Switchyard's message format. */
@@ -46,15 +57,15 @@ export interface RoutingMessage {
 
 export interface DecisionRequest {
   model?: string | null;
-  context: unknown;
+  input: RoutingMessage[];
   questions: Record<string, DecisionQuestion>;
 }
 
 export interface DecisionQuestion {
-  instructions: unknown;
+  instructions: string;
   kind:
     | { type: "boolean"; data: { true_description?: unknown; false_description?: unknown } }
-    | { type: "choice"; data: { options: { id: string; description?: unknown }[] } }
+    | { type: "choice"; data: { options: { id: string; description: string }[] } }
     | { type: "score"; data: { levels: unknown[] } };
 }
 
@@ -82,7 +93,7 @@ export interface DecisionAnswer {
 
 type NativeStep =
   | { kind: "decision"; request: string }
-  | { kind: "done"; model: string; state: string | null };
+  | { kind: "done"; model: string; state: string | null; systemPrompt: string | null };
 
 interface NativeRun {
   next(response: string | null, error: string | null): Promise<NativeStep>;
@@ -162,9 +173,10 @@ export class CompositeRouter {
         const step = await Promise.race([run.next(response, failure), aborted]);
         if (signal?.aborted) throw abortError();
         if (step.kind === "done") {
-          return step.state === null
-            ? { model: step.model }
-            : { model: step.model, state: JSON.parse(step.state) };
+          const selection: Selection = { model: step.model };
+          if (step.state !== null) selection.state = JSON.parse(step.state);
+          if (step.systemPrompt !== null) selection.systemPrompt = step.systemPrompt;
+          return selection;
         }
         response = null;
         failure = null;

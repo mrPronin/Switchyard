@@ -15,6 +15,9 @@ use serde_json::{Map, Value};
 
 use crate::format::FormatId;
 
+/// Maximum temperature on the shared IR's zero-based scale.
+pub const MAX_IR_TEMPERATURE: f64 = 2.0;
+
 /// Actor role normalized across provider APIs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, strum_macros::Display)]
 #[serde(rename_all = "snake_case")]
@@ -48,15 +51,24 @@ pub struct Message {
     pub role: Role,
     /// Ordered message content.
     pub content: Vec<ContentBlock>,
+    /// OpenAI Responses assistant message `phase`, such as `commentary` or `final_answer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
 }
 
 impl Message {
-    /// Creates a text-only message for the given role.
-    pub fn text(role: Role, text: impl Into<String>) -> Self {
+    /// Creates a message with no `phase`.
+    pub fn new(role: Role, content: Vec<ContentBlock>) -> Self {
         Self {
             role,
-            content: vec![ContentBlock::Text { text: text.into() }],
+            content,
+            phase: None,
         }
+    }
+
+    /// Creates a text-only message for the given role.
+    pub fn text(role: Role, text: impl Into<String>) -> Self {
+        Self::new(role, vec![ContentBlock::Text { text: text.into() }])
     }
 
     /// Concatenates text-like content blocks when the message has any.
@@ -448,7 +460,9 @@ pub enum ToolChoice {
 /// Provider sampling parameters with common cross-provider names.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SamplingParams {
-    /// Sampling temperature.
+    /// Sampling temperature on the `0.0..=MAX_IR_TEMPERATURE` scale.
+    /// Directly constructed requests use this scale; omission retains provider defaults.
+    /// See [`MAX_IR_TEMPERATURE`].
     pub temperature: Option<f64>,
     /// Nucleus-sampling probability mass.
     pub top_p: Option<f64>,
@@ -477,6 +491,12 @@ pub struct ReasoningParams {
     /// Provider reasoning controls without a normalized field.
     pub raw: Option<Value>,
 }
+
+/// Request extension key that marks a request decoded from an Anthropic Messages body.
+///
+/// Codecs skip this key when they copy unknown provider fields, so callers cannot set it.
+/// Prompt edits remove it from preserved Anthropic bodies for the same reason.
+pub const ANTHROPIC_REQUEST_KEY: &str = "switchyard_anthropic_request";
 
 /// Provider-specific fields that do not have first-class conversation fields.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -536,6 +556,20 @@ pub struct LlmRequest {
     pub instructions: Vec<InstructionBlock>,
     /// Ordered conversation messages.
     pub messages: Vec<Message>,
+    /// This request-local count tracks temporary notes appended after the caller's conversation.
+    /// The HTTP client uses it to choose a cache breakpoint before the notes, subject to
+    /// provider support, caller policy, marker limits, and an eligible prefix.
+    /// Rust moves and clones retain the count.
+    /// Serialization omits the count, and deserialization resets it to zero.
+    /// Note text and preserved provider bodies remain serialized.
+    #[serde(skip)]
+    pub temporary_note_count: usize,
+    /// Whether this request performs compaction or resumes from a summary.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_compaction: bool,
+    /// Whether the history contains a recognized compaction marker.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub has_compaction: bool,
     /// Tools available to the model.
     pub tools: Vec<Tool>,
     /// Policy controlling model tool selection.
@@ -562,6 +596,9 @@ pub struct Usage {
     /// The upstream provider reports this monetary charge in USD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_cost: Option<f64>,
+    /// Optional provider-reported cost breakdown in USD, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_details: Option<CostDetails>,
     /// Non-cached input tokens. Provider codecs normalize aggregate OpenAI
     /// input counts by subtracting the cache detail fields.
     pub input_tokens: Option<u64>,
@@ -579,6 +616,14 @@ pub struct Usage {
     pub reasoning_tokens: Option<u64>,
 }
 
+/// Optional provider-reported cost breakdown in USD.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostDetails {
+    /// Underlying model inference cost in USD when billed separately from `provider_cost`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_inference_cost: Option<f64>,
+}
+
 /// Optional cache-token detail kept out of the common, cache-free usage allocation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputCacheUsage {
@@ -592,6 +637,20 @@ pub struct InputCacheUsage {
 }
 
 impl Usage {
+    /// Returns the upstream inference cost in USD, when reported.
+    pub fn upstream_inference_cost(&self) -> Option<f64> {
+        self.cost_details
+            .as_ref()
+            .and_then(|details| details.upstream_inference_cost)
+    }
+
+    /// Sets the upstream inference cost in USD.
+    pub fn set_upstream_inference_cost(&mut self, value: f64) {
+        self.cost_details
+            .get_or_insert_with(CostDetails::default)
+            .upstream_inference_cost = Some(value);
+    }
+
     /// Builds cache detail when at least one count is present.
     pub fn cache_details(
         cached_input_tokens: Option<u64>,

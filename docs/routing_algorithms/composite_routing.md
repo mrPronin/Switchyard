@@ -9,7 +9,7 @@ fit the same route type.
 
 One pairing: a classifier selects the stage router's starting policy.
 By default, an efficient classification selects efficient-first with `efficient_first_threshold`
-(default `0.5`).
+(default `0.4`).
 A capable classification defaults to capable-first with `capable_first_threshold`
 (default `0.0`). Both thresholds are configurable from `0.0` to `1.0`.
 Tool signals can still change the tier
@@ -17,10 +17,16 @@ during execution. Both algorithms and the
 relationship between them are fixed, and the configuration below names them
 directly rather than composing arbitrary algorithms.
 
-Under capable-first, `stage.efficient_hold_turns` defaults to `-1`: after switching
-to efficient, it stays there until the next user-turn reset or session reset. Efficient-first
-defaults to `0`. Set this field explicitly to override either default. `0`
-disables the hold, and a positive value holds that many subsequent requests.
+Under capable-first, `stage.efficient_sticky` defaults to `true`: after switching
+to efficient, it stays there until the next user-turn reset or session reset.
+Efficient-first defaults to `false`. Set `stage.efficient_sticky` or
+`stage.capable_sticky` explicitly to override either default. `stage.hold_turns`
+controls finite holds after a switch (`0` disables them).
+
+The capable-first profile adds a planning prompt and defaults to no capable hold.
+The efficient-first profile holds model choices for two requests after escalation.
+Both profiles use three recent tool results. Explicit shared and profile settings
+override these defaults. Set `capable_system_prompt = ""` to disable the planning prompt.
 
 The classifier can use an LLM judge or a decision model. A decision
 model is configured through a decision client and target, separately from the
@@ -45,7 +51,7 @@ classify_trigger = "user_turn"
 [routes.switchyard.stage]
 capable_target = "strong"
 efficient_target = "weak"
-efficient_first_threshold = 0.5
+efficient_first_threshold = 0.4
 capable_first_threshold = 0.0
 
 [routes.switchyard.stage.tool_semantics]
@@ -58,28 +64,37 @@ new = ["send_message"]
 `[routes.switchyard.classifier]` is required and takes the `stage_router` classifier fields.
 `classify_trigger` sets how often the judge runs: `user_turn` re-picks the tier
 whenever the user speaks, `new_session` picks once and holds it.
+Compaction continuations keep the selected profile. Translation recognizes native
+signals and known summary wrappers, then sets `is_compaction` in the IR. Stage reads
+`has_compaction` for its existing history check. Direct IR callers can set these flags.
 `[routes.switchyard.stage]` takes the stage settings, but accepts neither `picker`
 nor a second `classifier`. The outer classifier supplies the default tier.
 `confidence_threshold` remains an alias for `efficient_first_threshold`.
 Custom `tool_semantics` remain stage-local and have the same additive behavior as
-on a standalone stage route.
+on a standalone stage route. You can also add an optional
+`[routes.switchyard.stage.pool]` table (`targets` and optional `positions`) so
+both stage profiles score across more than two targets. `stage.pool` cannot be
+combined with per-profile `capable_target` or `efficient_target` overrides.
 
 ### Independent stage profiles
 
-Add these tables beside `stage` to configure each profile over the shared target pair:
+Profiles inherit targets from `stage`. Override either target to use its configured client for that tier.
+Completion fallbacks stay within the selected profile's target pair.
 
 ```toml
 [routes.switchyard.efficient]
 picker = "efficient_first"
 confidence_threshold = 0.5
-efficient_hold_turns = 0
+efficient_sticky = false
 capable_system_prompt = "Resolve the difficult step."
 efficient_system_prompt = "Carry out the next concrete step."
 
 [routes.switchyard.capable]
+capable_target = "alternate_strong"
+efficient_target = "alternate_weak"
 picker = "capable_first"
 confidence_threshold = 0.2
-efficient_hold_turns = -1
+efficient_sticky = true
 capable_system_prompt = "Plan the work and resolve uncertain steps."
 efficient_system_prompt = "Continue implementing the plan."
 ```
@@ -88,7 +103,6 @@ Both profiles use the [stage tuning and prompt settings](stage_router_routing.md
 The judge's verdict selects `efficient` or `capable`. Their pickers default to
 efficient-first and capable-first respectively. Override `picker` to use either
 mode in either profile, including capable-first in both.
-Targets stay in `stage` and the profile selector stays in `classifier`.
 Each profile can also define its own `classifier` table, using the standalone
 stage classifier settings and target. It runs only when stage signals abstain.
 On model fallback, each candidate receives the active profile's prompt for its tier.
@@ -143,35 +157,37 @@ decision_client = "decisions"
 [routes.switchyard.classifier]
 target = "judge"
 classify_trigger = "user_turn"
-
-[routes.switchyard.classifier.decision]
-cutoff = 0.4
-candidates = { a = "strong", b = "weak" }
-evidence = { description = "Add task-relevant evidence comparing a and b." }
 ```
 
-Both candidates must be completion targets. The judge must be a decision target.
+The judge must be a decision target. Switchyard then uses the default decision
+settings. Add a `[routes.switchyard.classifier.decision]` table to change them.
 See the [decision client reference](../reference/toml_schema.md#decision_clientsname)
 for OpenAI Decisions configuration.
 
-By default, the classifier selects capable when `probabilities.advantage` exceeds `cutoff`.
+The judge receives the opening task, the recent conversation window, and one choice
+question. Composite excludes inline system and developer messages from this input.
+The default choices are `capable` (start with the capable model) and `efficient`
+(start with the efficient model). The classifier selects capable when
+`probabilities.capable` is above `cutoff`. The Composite default cutoff is `0.92`.
 Calibrate the cutoff for your tasks and models. Omit LLM-only settings such as
 `base_threshold`, `threshold_step` and `prompt` when using a decision model.
 On judge failure, the default is to retain the last classified tier or use
 efficient for a new session. Set `classifier.fail_open = false` to return the error.
 
-To ask a custom two-choice question, set `instructions` and `criteria` in the
-decision block. Criteria keys must exactly match the two candidate labels.
-The probability for the label mapped to the capable target must exceed `cutoff`
-to select that tier. This also works in standalone and Stage decision judges.
+To ask a custom question, set `instructions`, `choices`, and `apply_cutoff_to`
+in the decision block. The probability of the `apply_cutoff_to` choice must be
+above `cutoff` to select the capable tier. Any other result selects the
+efficient tier. This also works in standalone and Stage decision judges.
 
 ```toml
 [routes.switchyard.classifier.decision]
 cutoff = 0.92
-candidates = { capable_first = "strong", efficient_first = "weak" }
 instructions = "Choose the Stage profile best suited to the task."
-criteria = { capable_first = "Start capable", efficient_first = "Start efficient" }
-evidence = {}
+apply_cutoff_to = "capable_first"
+choices = [
+  { id = "capable_first", description = "Start capable" },
+  { id = "efficient_first", description = "Start efficient" },
+]
 ```
 
 ## Sessions

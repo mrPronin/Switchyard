@@ -11,9 +11,9 @@ use serde_json::{Map, Value, json};
 
 use crate::LlmResponseChunk;
 use crate::codecs::anthropic::AnthropicMessagesStreamCodec;
+use crate::codecs::converse::{AmazonConverseStreamCodec, stream::ConverseStreamState};
 use crate::codecs::openai_chat::OpenAiChatStreamCodec;
 use crate::codecs::responses::OpenAiResponsesStreamCodec;
-use crate::engine::{FormatRegistry, TranslationEngine};
 use crate::error::{Result, TranslationError};
 use crate::format::{FormatId, WireFormat};
 use crate::llm::Usage;
@@ -39,12 +39,11 @@ pub struct StreamTranslationState {
     pub errored: bool,
     pub usage: Usage,
 
+    #[serde(default)]
+    pub(crate) converse: ConverseStreamState,
     pub(crate) output_tokens_seen: u64,
     pub(crate) saw_backend_usage: bool,
     pub(crate) stop_reason: Option<String>,
-    /// Refusal metadata carried by the source, replayed instead of a synthesized
-    /// object so a named policy category and its explanation are not flattened away.
-    pub(crate) stop_details: Option<Value>,
     pub(crate) emitted_message_delta: bool,
 
     pub(crate) next_content_index: usize,
@@ -54,6 +53,9 @@ pub struct StreamTranslationState {
     pub(crate) tool_states: BTreeMap<usize, StreamToolState>,
     #[serde(default)]
     pub(crate) pending_chat_tool_names: BTreeMap<usize, String>,
+    /// Choices that decoded a refusal, including an empty refusal string.
+    #[serde(default)]
+    pub(crate) chat_refusal_choices: std::collections::BTreeSet<usize>,
     #[serde(default)]
     pub(crate) active_anthropic_tool: Option<usize>,
     #[serde(default)]
@@ -89,6 +91,8 @@ pub struct StreamTranslationState {
 
     pub(crate) reasoning_block_index: Option<usize>,
     pub(crate) reasoning_block_started: bool,
+    #[serde(default)]
+    pub(crate) anthropic_signature_emitted: bool,
 }
 
 // One Responses reasoning output item under construction by the encoder.
@@ -158,16 +162,31 @@ impl StreamTranslationState {
     }
 }
 
-/// Registry-backed streaming translator.
-#[derive(Default)]
-pub struct StreamTranslationEngine {
-    engine: TranslationEngine,
-}
-
 /// Codec contract for one provider streaming event format.
 pub trait StreamCodec: Send + Sync {
     /// Returns the stream format handled by this codec.
     fn format(&self) -> FormatId;
+
+    /// Returns whether a JSON event establishes stream completion.
+    fn is_terminal_event(&self, event: &Value) -> bool;
+
+    /// Returns whether decoding stops after yielding a terminal JSON event.
+    ///
+    /// The default keeps reading so codecs can emit trailing events, such as usage.
+    fn stops_at_terminal_event(&self) -> bool {
+        false
+    }
+
+    /// Returns whether the SSE `[DONE]` marker establishes stream completion.
+    ///
+    /// The marker ends consumption even when this returns `false`; a terminal JSON event
+    /// must then have been observed to avoid a premature-EOF error.
+    fn sse_done_is_terminal(&self) -> bool;
+
+    /// Overrides the model reported by an encoded or preserved event.
+    ///
+    /// Called only when a served model was supplied, including for events emitted by `finish`.
+    fn stamp_streamed_response_model(&self, event: &mut Value, served_model: &str);
 
     /// Decodes one provider event into zero or more neutral events.
     fn decode_event(
@@ -234,6 +253,7 @@ impl StreamCodecRegistry {
     pub fn with_builtins() -> Self {
         let mut registry = Self::new();
         registry.register(OpenAiChatStreamCodec);
+        registry.register(AmazonConverseStreamCodec);
         registry.register(AnthropicMessagesStreamCodec);
         registry.register(OpenAiResponsesStreamCodec);
         registry
@@ -250,47 +270,6 @@ impl StreamCodecRegistry {
         self.codecs.get(&format).cloned().ok_or_else(|| {
             TranslationError::Other(format!("no stream codec registered for {format}"))
         })
-    }
-}
-
-impl StreamTranslationEngine {
-    /// Creates a streaming engine from an explicit codec registry.
-    pub fn new(registry: StreamCodecRegistry) -> Self {
-        Self {
-            engine: TranslationEngine::with_registries(FormatRegistry::with_builtins(), registry),
-        }
-    }
-
-    /// Translates one source provider event into target provider events.
-    pub fn translate_event(
-        &self,
-        state: &mut StreamTranslationState,
-        source: impl Into<FormatId>,
-        target: impl Into<FormatId>,
-        event: &Value,
-    ) -> Result<Vec<Value>> {
-        self.engine.translate_event(state, source, target, event)
-    }
-
-    /// Finishes target-provider stream emission after the source stream closes.
-    pub fn finish(
-        &self,
-        state: &mut StreamTranslationState,
-        target: impl Into<FormatId>,
-    ) -> Result<Vec<Value>> {
-        self.engine.finish_stream(state, target)
-    }
-
-    /// Convenience helper using built-in codecs and error events instead of `Result`.
-    pub fn translate_event_with_builtins(
-        state: &mut StreamTranslationState,
-        source: impl Into<FormatId>,
-        target: impl Into<FormatId>,
-        event: &Value,
-    ) -> Vec<Value> {
-        Self::default()
-            .translate_event(state, source, target, event)
-            .unwrap_or_else(|error| vec![json!({"error": {"message": error.to_string()}})])
     }
 }
 
@@ -345,6 +324,7 @@ pub(crate) fn encode_response_stream_event(
             target_codec.observe_replayed_event(state, &raw, normalized);
             return vec![raw];
         }
+        state.source = Some(source);
     }
 
     normalized

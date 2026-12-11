@@ -6,10 +6,6 @@
 package switchyard
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../../crates/switchyard-ffi/include
-#cgo LDFLAGS: ${SRCDIR}/../../target/release/libswitchyard_ffi.a
-#cgo linux LDFLAGS: -ldl -lpthread -lm
-#cgo darwin LDFLAGS: -framework Security -framework CoreFoundation -liconv
 #include <stdlib.h>
 #include "switchyard.h"
 extern void syGoNext(uintptr_t user_data, char *error, char *step_json);
@@ -25,6 +21,9 @@ import (
 	"sync"
 	"unsafe"
 )
+
+// Backend returns the compiled routing backend: "native" or "wasm".
+func Backend() string { return "native" }
 
 type nativeBackend struct {
 	mu  sync.RWMutex
@@ -51,6 +50,22 @@ func (backend *nativeBackend) close() {
 		C.sy_router_free(backend.ptr)
 		backend.ptr = nil
 	}
+}
+
+func (backend *nativeBackend) targetModels() (map[string]TargetModel, error) {
+	backend.mu.RLock()
+	defer backend.mu.RUnlock()
+	if backend.ptr == nil {
+		return nil, errors.New("Switchyard router is closed")
+	}
+	var output *C.char
+	if err := nativeError(C.sy_router_target_models(backend.ptr, &output)); err != nil {
+		return nil, err
+	}
+	defer C.sy_string_free(output)
+	var models map[string]TargetModel
+	err := json.Unmarshal([]byte(C.GoString(output)), &models)
+	return models, err
 }
 
 func (backend *nativeBackend) newRun(input Input) (*C.SyRun, error) {

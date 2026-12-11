@@ -168,10 +168,13 @@ When `strong_max_calls` is set, the request after that many strong-tier turns re
 to weak even if the judge has not released it. `weak_cooldown_calls` then
 prevents immediate re-escalation and avoids turn-by-turn bouncing.
 
-If the strong target is unavailable during a review, the normal candidate
-fallback may serve the weak target. Switchyard does not judge that fallback as a
-strong answer, clears any partial release streak, and retries the strong phase
-on the next turn.
+During a strong-tier review, the native Rust runner calls only the strong target.
+If that call still fails with an HTTP error after any configured retries, the
+runner returns the error. A custom host can try the weak target as a fallback.
+If the weak target answers, the host must call `Response::set_served_model` with
+the weak target before returning the response. Switchyard then skips the judge,
+clears any partial release streak, and retries the strong phase on the next turn.
+Without that metadata, Switchyard judges the answer as a strong-tier response.
 
 `confirmations` is the main cost dial. `1` latches sooner and spends more on the
 strong tier. `2` or higher requires a session identity, because the streak is
@@ -186,7 +189,9 @@ next request.
 
 Anchor and transcript caps remain fixed. Set the route-level
 `max_output_tokens` key to change the judge's reply budget. Any decline or
-verdict without new evidence resets the streak to zero.
+verdict without new evidence resets the streak to zero. Set `judge_deadline_ms`
+to bound the whole judge consultation in milliseconds; on expiry the judge is
+treated as unavailable and the session stays where it is.
 
 ## Run the route
 
@@ -257,3 +262,4 @@ retained nor logged.
 - [LLM Classifier Routing](llm_classifier_routing.md): pick a tier up front
   instead of judging the run.
 - [Mechanics of Libsy](../mechanics_of_libsy.md): the execution model and host responsibilities.
+- [Tuning](../tuning/index.md): check your current route and compare candidate settings on your workload.

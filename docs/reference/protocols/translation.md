@@ -6,7 +6,8 @@ For field mappings, use **[LLM Requests](llm_requests.md)** and
 
 <a href="../../../rust/switchyard_translation/engine/struct.TranslationEngine.html"><code>TranslationEngine</code></a> converts between provider JSON and Switchyard protocol
 types. It makes no network calls. <a href="../../../rust/switchyard_protocol/format/enum.WireFormat.html"><code>WireFormat</code></a> identifies the built-in Chat
-Completions, Responses, and Anthropic Messages formats. <a href="../../../rust/switchyard_protocol/format/struct.FormatId.html"><code>FormatId</code></a> can also
+Completions, Responses, Anthropic Messages, and Amazon Bedrock Converse formats.
+<a href="../../../rust/switchyard_protocol/format/struct.FormatId.html"><code>FormatId</code></a> can also
 identify custom formats registered through the codec interfaces.
 
 ## Engine operations
@@ -36,7 +37,6 @@ These defaults come from <a href="../../../rust/switchyard_translation/policy/st
 
 | Field and type | Default | Meaning |
 |---|---|---|
-| <a href="../../../rust/switchyard_translation/policy/struct.TranslationPolicy.html#structfield.unknown_field_policy"><code>TranslationPolicy.unknown_field_policy: UnknownFieldPolicy</code></a> | <a href="../../../rust/switchyard_translation/policy/enum.UnknownFieldPolicy.html#variant.Preserve"><code>UnknownFieldPolicy::Preserve</code></a> | Keep unknown provider fields where the codec can retain them. Alternatives warn and drop, or reject. |
 | <a href="../../../rust/switchyard_translation/policy/struct.TranslationPolicy.html#structfield.lossy_conversion_policy"><code>TranslationPolicy.lossy_conversion_policy: LossyConversionPolicy</code></a> | <a href="../../../rust/switchyard_translation/policy/enum.LossyConversionPolicy.html#variant.AllowWithDiagnostics"><code>LossyConversionPolicy::AllowWithDiagnostics</code></a> | Allow known losses and record warnings. Use <a href="../../../rust/switchyard_translation/policy/enum.LossyConversionPolicy.html#variant.Reject"><code>LossyConversionPolicy::Reject</code></a> to fail on known lossy conversions. |
 | <a href="../../../rust/switchyard_translation/policy/struct.TranslationPolicy.html#structfield.deterministic_ids"><code>TranslationPolicy.deterministic_ids: DeterministicIdPolicy</code></a> | <a href="../../../rust/switchyard_translation/policy/enum.DeterministicIdPolicy.html#variant.GenerateStable"><code>DeterministicIdPolicy::GenerateStable</code></a>, prefix `sw` | Generate stable IDs when needed. The alternative preserves IDs without generation. |
 | <a href="../../../rust/switchyard_translation/policy/struct.TranslationPolicy.html#structfield.preservation"><code>TranslationPolicy.preservation: PreservationPolicy</code></a> | <a href="../../../rust/switchyard_translation/policy/enum.PreservationPolicy.html#variant.InMemory"><code>PreservationPolicy::InMemory</code></a> | Retain original parsed bodies in protocol values for replay. |
@@ -76,6 +76,20 @@ Use a separate <a href="../../../rust/switchyard_translation/codecs/stream/struc
 provider events to <a href="../../../rust/switchyard_translation/engine/struct.TranslationEngine.html#method.decode_stream_event"><code>decode_stream_event</code></a>, pass the resulting event to
 <a href="../../../rust/switchyard_translation/engine/struct.TranslationEngine.html#method.encode_stream_event"><code>encode_stream_event</code></a>, and call <a href="../../../rust/switchyard_translation/engine/struct.TranslationEngine.html#method.finish_stream"><code>finish_stream</code></a> when the source closes.
 The encoder may emit several target events for one input event.
+
+For byte streams, `decode_stream` reads Amazon EventStream frames for
+`amazon_converse` and SSE for the other built-in formats. `encode_stream` returns
+parsed events. Each Converse event has one key, such as
+`{"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"hello"}}}`.
+The caller supplies the HTTP response framing. For Converse, pass each event to
+<a href="../../../rust/switchyard_translation/codecs/converse/fn.encode_frame.html"><code>codecs::converse::encode_frame</code></a>
+and write the returned bytes to the response body in order. The Switchyard
+server does this for `/model/{modelId}/converse-stream`.
+
+Converse can send token usage in a `metadata` event after `messageStop`. Read
+through the end of the stream to receive it. When encoding usage from another
+format, Switchyard omits unavailable latency metrics. Citation, image, and
+server-side tool events are retained for same-format replay.
 
 When the source and target formats match, a preserved event replays its retained
 JSON. Cross-format encoding uses normalized chunks. After changing a stream

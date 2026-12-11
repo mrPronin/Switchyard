@@ -128,6 +128,9 @@ impl Classifier for DirectiveClassifier {
                 target,
                 confidence: 1.0,
                 category: Some(directive.category.clone()),
+                // Same as a judge pick: the merge with upstream #1417 keeps directives
+                // revisable, as they were before `target_locked` existed.
+                target_locked: false,
             }]),
             None,
         ))
@@ -247,6 +250,7 @@ mod tests {
                 content: vec![],
                 is_error: None,
             })],
+            phase: None,
         };
         let got = routed(
             &c,
